@@ -17,7 +17,7 @@ Single HTML page, real-time streaming via Server-Sent Events (SSE), dark-themed 
 | **AI Agent** | QNN/ONNX backend status, embedding throughput, ChromaDB metrics |
 | **RAM** | Usage, cached, buffers, swap, zram compression ratios |
 | **Disk** | NVMe health (SMART), I/O throughput, temperature sensors |
-| **Network** | Per-interface throughput, IPs, DNS/ping connectivity checks |
+| **Network** | Per-interface throughput, IPs, DNS/ping connectivity checks (router + internet, optional server ping) |
 | **Docker** | All containers with running/exited status |
 | **Thermal Map** | 35+ thermal zones across CPU/GPU/NPU/DDR/PMIC/modem/board skin |
 | **Voltages** | 20+ PMIC regulators (VPH PWR, BOB, core rails, peripheral rails) |
@@ -51,7 +51,41 @@ docker compose up -d --build
 
 Open `http://<radxa-ip>:3999/`
 
-That's it. No config files, no env vars, no setup wizard.
+That's it. No config files, no setup wizard. All options (LAN targets, auth, alerts, server ping) are optional env vars — see [Configuration](#configuration).
+
+## Configuration
+
+No config files — everything is optional environment variables, declared
+empty by default in `docker-compose.yml` (empty = built-in default).
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `Q6A_PORT` | `3999` | HTTP port |
+| `Q6A_ROUTER_IP` | `192.168.1.1` | LAN health target (DNS reachability checks) |
+| `Q6A_SERVER_IP` | *unset* | Optional server pinged every 15s for latency; leave empty to hide the ping row |
+| `Q6A_AGENT_URL` | `http://localhost:4210` | AI agent API to poll (section stays quiet when it's not running) |
+| `Q6A_CONTAINER_PREFIX` | *empty* | Strips this prefix from container names in the Docker section |
+| `Q6A_AUTH_TOKEN` | *unset* | Require a token on all routes (see below) |
+| `Q6A_ALERT_WEBHOOK` | *unset* | POST JSON to this URL whenever the health issue set changes |
+
+### Authentication
+
+Open by default — fine on a trusted home LAN. To lock it down:
+
+```yaml
+environment:
+  Q6A_AUTH_TOKEN: "long-random-string"
+```
+
+Then open `http://<radxa-ip>:3999/?token=long-random-string`, or send
+`Authorization: Bearer <token>` (e.g. from scripts). `/healthz` stays open so
+the container healthcheck keeps working.
+
+### Alerts
+
+Point `Q6A_ALERT_WEBHOOK` at any HTTP endpoint (webhook, ntfy, Home Assistant, …).
+It receives `{"host", "time", "health", "issues"}` whenever the issue set
+changes — including recovery — and nothing else (no per-cycle spam).
 
 ## Requirements
 
@@ -76,6 +110,8 @@ The dashboard has endpoints:
 - `GET /` — serves the HTML UI (embedded in `dashboard.py`, no static files)
 - `GET /stream` — real-time telemetry stream via Server-Sent Events (SSE)
 - `GET /api` — returns the latest snapshot as JSON
+- `GET /export` — CSV export of the last ~4 minutes of history
+- `GET /healthz` — liveness probe (unauthenticated; used by the Dockerfile healthcheck)
 
 ### Hardware Discovery
 
@@ -101,8 +137,8 @@ The entire UI is embedded as a Python string in `dashboard.py`. Edit the `DASHBO
 - Voltage regulator display names
 - Refresh interval (default 2000ms)
 
-Note: Some of the things are hardcoded (like the DNS and other things, since I also have a Raspberry pi, which I am using as a DHCP server, for VPN and Ad blocking, network wide)
--- Feel free to modify those. 
+Note: Deployment-specific values (LAN health targets, agent URL, container
+prefix, auth) are environment variables — see [Configuration](#configuration).
 
 ## Disclaimer
 
