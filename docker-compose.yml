@@ -1,12 +1,20 @@
 services:
   monitor:
     build: .
+    image: radxa-q6a-monitor
     container_name: radxa-q6a-monitor
     network_mode: host
+    # Empty string = "not set" (dashboard falls back to its default, see _env())
+    environment:
+      Q6A_ROUTER_IP: ""          # LAN health target, default 192.168.1.1
+      Q6A_AUTH_TOKEN: ""         # e.g. "long-random-string" → open http://host:3999/?token=...
+      Q6A_ALERT_WEBHOOK: ""      # e.g. "https://..." → POST JSON on health change
+      Q6A_SERVER_IP: ""          # Server ping target, default none
     volumes:
       - /sys:/sys:ro
       - /proc:/proc:ro
       - /dev:/dev:ro
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /etc/os-release:/host-os-release:ro
     privileged: true
     restart: unless-stopped

@@ -1,30 +1,87 @@
 #!/usr/bin/env python3
-"""Radxa Q6A Monitor — Qualcomm QCS6490 — Port 3999."""
-import json, subprocess, os, time, re, signal, threading
+"""Radxa Q6A Monitor — Qualcomm QCS6490 — Port 3999.
+
+Improved by Qwen (LLM) for Tripole, Dec 2026.
+"""
+import json, subprocess, os, time, re, signal, threading, datetime, socket, struct, sys, logging
+import csv, hmac, io, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from collections import deque
 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
+log = logging.getLogger("q6a")
+
 signal.signal(signal.SIGCHLD, signal.SIG_IGN)
-PORT = 3999
+def _env(name, default):
+    """Env var with empty-string-as-unset semantics (compose defines vars as "")."""
+    v = os.environ.get(name, "")
+    return default if v == "" else v
+
+PORT = int(_env("Q6A_PORT", "3999"))
 HISTORY = 120  # ~4min at 2s intervals
+
+# ═══ CONFIG (override via env vars in docker-compose; empty = default) ═══
+ROUTER_IP = _env("Q6A_ROUTER_IP", "192.168.1.1")  # LAN health target
+SERVER_IP = _env("Q6A_SERVER_IP", "")  # Server ping target (latency test); empty = disabled
+AGENT_URL = _env("Q6A_AGENT_URL", "http://localhost:4210")
+CONTAINER_PREFIX = _env("Q6A_CONTAINER_PREFIX", "")  # stripped from container names
+DNS_TIMEOUT = 1.0  # s, per DNS health query
+AUTH_TOKEN = _env("Q6A_AUTH_TOKEN", "")  # empty = open access; set → require ?token= or Bearer
+ALERT_WEBHOOK = _env("Q6A_ALERT_WEBHOOK", "")  # empty = off; POST JSON on health change
 
 LATEST_STATS = "{}"
 STATS_EVENT = threading.Event()
+STATS_SEQ = 0
+FAST_INTERVAL = 2
+
+_last_issues = None
+
+def _maybe_alert(issues):
+    """POST to ALERT_WEBHOOK when the issue set changes (incl. recovery). No-op on startup."""
+    global _last_issues
+    cur = tuple(sorted(issues))
+    if cur == _last_issues:
+        return
+    first = _last_issues is None
+    _last_issues = cur
+    if first or not ALERT_WEBHOOK:
+        return
+    payload = json.dumps({
+        "host": socket.gethostname(),
+        "time": datetime.datetime.now().isoformat(timespec="seconds"),
+        "health": "ISSUES" if cur else "OK",
+        "issues": list(cur) if cur else ["recovered"],
+    }).encode()
+    def post():
+        import urllib.request
+        try:
+            req = urllib.request.Request(ALERT_WEBHOOK, data=payload, headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                log.info("alert POSTed (HTTP %s): %s", r.status, payload.decode())
+        except Exception:
+            log.exception("alert webhook POST failed")
+    threading.Thread(target=post, daemon=True).start()
 
 def stats_loop():
-    global LATEST_STATS
+    global LATEST_STATS, STATS_SEQ
     while True:
         try:
-            LATEST_STATS = json.dumps(get_stats())
+            t0 = time.time()
+            st = get_stats()
+            LATEST_STATS = json.dumps(st)
+            STATS_SEQ += 1
             STATS_EVENT.set()
-            STATS_EVENT.clear()
+            _maybe_alert(st.get("issues", []))
+            dt = time.time() - t0
+            if dt > 1.5:
+                log.warning("stats cycle took %.1fs", dt)
         except Exception:
-            pass
-        time.sleep(2)
+            log.exception("stats cycle failed")
+        time.sleep(FAST_INTERVAL)
 
 
 # ── History buffers ──
-cpu_hist = deque(maxlen=HISTORY)
+cpu_pct_hist = deque(maxlen=HISTORY)
 ram_hist = deque(maxlen=HISTORY)
 gpu_hist = deque(maxlen=HISTORY)
 net_rx_hist = deque(maxlen=HISTORY)
@@ -39,6 +96,7 @@ prev_net = {"rx": 0, "tx": 0, "ts": 0}
 prev_disk = {"r": 0, "w": 0, "ts": 0}
 _nvme_cache = {"ts": 0, "data": {}}
 _prev_cpu_core = {}  # per-core jiffies for pct calc
+_prev_cpu = {}  # overall jiffies for pct calc
 
 # ── Dynamic hwmon discovery (lazy — built on first use) ──
 _hwmon = None
@@ -89,6 +147,119 @@ def run(cmd, timeout=5):
         return ""
 
 
+# ── Network / connectivity helpers (no extra packages needed in container) ──
+
+_iface_cache = {"ts": 0, "iface": None}
+
+def get_primary_iface():
+    """Interface carrying the default route (/proc/net/route), 30s cache."""
+    now = time.time()
+    if now - _iface_cache["ts"] < 30:
+        return _iface_cache["iface"]
+    iface = None
+    try:
+        with open("/proc/net/route") as f:
+            next(f)
+            for line in f:
+                parts = line.split()
+                if len(parts) > 1 and parts[1] == "00000000":
+                    iface = parts[0]
+                    break
+    except Exception:
+        pass
+    _iface_cache.update(ts=now, iface=iface)
+    return iface
+
+
+def get_lan_ip():
+    """Local IP on the primary interface (fib_trie), UDP connect trick as fallback."""
+    primary = get_primary_iface()
+    if primary:
+        ip = get_iface_ips().get(primary)
+        if ip:
+            return ip
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("1.1.1.1", 53))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return ""
+
+
+def get_iface_ips():
+    """iface -> primary IPv4, from /proc/net/fib_trie ('Dev' tags, kernel >= 4.19)."""
+    ips, last_ip = {}, None
+    for ln in (read_file("/proc/net/fib_trie") or "").split("\n"):
+        ln = ln.strip()
+        m = re.fullmatch(r"(\d+\.\d+\.\d+\.\d+)", ln)
+        if m:
+            last_ip = m.group(1)
+            continue
+        m = re.fullmatch(r"/\d+ host LOCAL(?: Dev (\S+))?", ln)
+        if m and m.group(1) and last_ip:
+            ips.setdefault(m.group(1), last_ip)
+    return ips
+
+
+def _dns_query(ip, name="google.com", timeout=DNS_TIMEOUT):
+    """Minimal DNS A-query over UDP. Returns (server_responded, resolved_ip_or_None)."""
+    try:
+        tid = int.from_bytes(os.urandom(2), "big")
+        hdr = struct.pack(">HHHHHH", tid, 0x0100, 1, 0, 0, 0)
+        q = b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\x00" + struct.pack(">HH", 1, 1)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(timeout)
+        s.sendto(hdr + q, (ip, 53))
+        data, _ = s.recvfrom(1024)
+        s.close()
+        if len(data) < 12 or (data[2] & 0x80) == 0:  # QR bit must be set
+            return False, None
+        ancount = int.from_bytes(data[6:8], "big")
+        if ancount == 0:
+            return True, None  # server responded (NOERROR/empty)
+        off = 12
+        while data[off] != 0:            # skip question name
+            off += data[off] + 1
+        off += 1 + 4                     # root label + qtype + qclass
+        if data[off] & 0xC0:             # answer name: compression pointer
+            off += 2
+        else:
+            while data[off] != 0:
+                off += data[off] + 1
+            off += 1
+        rtype = int.from_bytes(data[off:off+2], "big")
+        rdlen = int.from_bytes(data[off+8:off+10], "big")
+        if rtype == 1 and rdlen == 4:
+            return True, socket.inet_ntoa(data[off+10:off+14])
+        return True, None
+    except Exception:
+        return False, None
+
+
+_nvme_size_cache = {"ts": 0, "size": None}
+
+def get_nvme_whole_size():
+    """Whole NVMe disk capacity in bytes via /sys/block (30s cache).
+    Same value on every partition/OS — unlike statvfs('/') which is per-partition."""
+    now = time.time()
+    if now - _nvme_size_cache["ts"] < 30:
+        return _nvme_size_cache["size"]
+    size = None
+    try:
+        for blk in sorted(os.listdir("/sys/block/")):
+            if re.fullmatch(r"nvme\d+n\d+", blk):
+                v = read_int(f"/sys/block/{blk}/size")
+                if v:
+                    size = v * 512
+                    break
+    except Exception:
+        pass
+    _nvme_size_cache.update(ts=now, size=size)
+    return size
+
+
 def get_nvme_smart():
     now = time.time()
     if now - _nvme_cache["ts"] < 30:
@@ -136,20 +307,83 @@ CORE_NAMES = {
     7: ("Prime", "Cortex-A78+"),
 }
 
+# Map thermal zone names to friendly labels
+THERMAL_LABELS = {
+    "cpu0-thermal": "CPU Core 0",
+    "cpu1-thermal": "CPU Core 1",
+    "cpu2-thermal": "CPU Core 2",
+    "cpu3-thermal": "CPU Core 3",
+    "cpuss0-thermal": "CPU Subsystem 0",
+    "cpuss1-thermal": "CPU Subsystem 1",
+    "cpu4-thermal": "CPU Core 4",
+    "cpu5-thermal": "CPU Core 5",
+    "cpu6-thermal": "CPU Core 6",
+    "cpu7-thermal": "CPU Core 7",
+    "cpu8-thermal": "CPU Cluster 0",
+    "cpu9-thermal": "CPU Cluster 1",
+    "cpu10-thermal": "CPU Cluster 2",
+    "cpu11-thermal": "CPU Cluster 3",
+    "aoss0-thermal": "AOSS 0",
+    "aoss1-thermal": "AOSS 1",
+    "gpuss0-thermal": "GPU Shader 0",
+    "gpuss1-thermal": "GPU Shader 1",
+    "nspss0-thermal": "NPU/DSP 0",
+    "nspss1-thermal": "NPU/DSP 1",
+    "video-thermal": "VPU (Adreno 633)",
+    "ddr-thermal": "DDR Memory",
+    "mdmss0-thermal": "Modem 0",
+    "mdmss1-thermal": "Modem 1",
+    "mdmss2-thermal": "Modem 2",
+    "mdmss3-thermal": "Modem 3",
+    "camera0-thermal": "Camera",
+    "pm8350c-thermal": "PMIC PM8350C",
+    "pm7250b-thermal": "PMIC PM7250B",
+    "pm7325-thermal": "PMIC PM7325",
+    "xo-thermal": "Crystal Oscillator",
+    "quiet-thermal": "Quiet Zone",
+    "msm-skin-thermal": "Board Skin",
+    "ufs-thermal": "UFS Controller",
+}
 
-def get_stats():
+
+# ═══ COLLECTORS ═══
+# get_stats() is split into per-subsystem collectors. Each is exception-isolated
+# (a failing section logs and degrades, never kills the cycle). Slow sections run
+# on a cached interval via _slow(); the rest runs every fast cycle (~2s).
+
+_slow_cache = {}
+
+def _fast(name, fn):
+    """Run a fast-tier collector; exceptions are logged, never fatal."""
+    try:
+        return fn()
+    except Exception:
+        log.exception("collector '%s' failed", name)
+        return None
+
+def _slow(key, interval, fn, default=None):
+    """Run fn at most once per `interval` seconds; cache and return its value."""
+    try:
+        e = _slow_cache.get(key)
+        if e is not None and time.time() - e[0] < interval:
+            return e[1]
+        val = fn()
+        _slow_cache[key] = (time.time(), val)
+        return val
+    except Exception:
+        log.exception("slow collector '%s' failed", key)
+        return default
+
+
+def collect_cpu():
+    """CPU: overall + per-core (freq, temp, usage). FAST tier."""
+    global _prev_cpu
     s = {}
-    now = time.time()
-
-    # ═══ CPU ═══
-    # Overall CPU pct
     try:
         with open("/proc/stat") as f:
             line = f.readline().split()
-        total = sum(int(x) for x in line[1:])
-        idle = int(line[4])
-        s["cpu_total"] = total
-        s["cpu_idle"] = idle
+        s["cpu_total"] = sum(int(x) for x in line[1:])
+        s["cpu_idle"] = int(line[4])
     except Exception:
         s["cpu_total"] = 0
         s["cpu_idle"] = 0
@@ -163,31 +397,27 @@ def get_stats():
     num_cores = os.cpu_count() or 8
     s["cores"] = num_cores
 
-    # Per-core stats
     cores = []
     try:
         with open("/proc/stat") as f:
             lines = f.readlines()
         for i in range(num_cores):
             core = {"id": i, "name": CORE_NAMES.get(i, ("Core", ""))}
-            # Frequency
             freq = read_int(f"/sys/devices/system/cpu/cpu{i}/cpufreq/scaling_cur_freq")
             max_freq = read_int(f"/sys/devices/system/cpu/cpu{i}/cpufreq/scaling_max_freq")
             min_freq = read_int(f"/sys/devices/system/cpu/cpu{i}/cpufreq/scaling_min_freq")
             governor = read_file(f"/sys/devices/system/cpu/cpu{i}/cpufreq/scaling_governor")
             online = read_file(f"/sys/devices/system/cpu/cpu{i}/online")
 
-            core["freq_mhz"] = round(freq / 1000) if freq else None
-            core["max_mhz"] = round(max_freq / 1000) if max_freq else None
-            core["min_mhz"] = round(min_freq / 1000) if min_freq else None
+            core["freq_mhz"] = round(freq / 1000) if freq is not None else None
+            core["max_mhz"] = round(max_freq / 1000) if max_freq is not None else None
+            core["min_mhz"] = round(min_freq / 1000) if min_freq is not None else None
             core["governor"] = governor or ""
             core["online"] = online != "0"
 
-            # Temperature — dynamic hwmon lookup by cpuN_thermal
             temp = hwmon_int(f"cpu{i}_thermal")
-            core["temp"] = round(temp / 1000, 1) if temp else None
+            core["temp"] = round(temp / 1000, 1) if temp is not None else None
 
-            # Per-core usage from /proc/stat
             for line in lines:
                 if line.startswith(f"cpu{i} "):
                     parts = line.split()
@@ -202,149 +432,168 @@ def get_stats():
                         core["pct"] = 0
                     _prev_cpu_core[i] = {"total": jiffies, "idle": j_idle}
                     break
-
             cores.append(core)
     except Exception:
-        pass
+        log.exception("per-core stats failed")
     s["cpu_cores"] = cores
 
     # Overall CPU pct from delta
-    if len(cpu_hist) > 0:
-        prev = cpu_hist[-1]
-        d_total = s["cpu_total"] - prev.get("total", 0)
-        d_idle = s["cpu_idle"] - prev.get("idle", 0)
+    prev = _prev_cpu
+    if prev:
+        d_total = s["cpu_total"] - prev["total"]
+        d_idle = s["cpu_idle"] - prev["idle"]
         s["cpu_pct"] = round((1 - d_idle / d_total) * 100, 1) if d_total > 0 else 0
     else:
         s["cpu_pct"] = 0
-    cpu_hist.append({"total": s["cpu_total"], "idle": s["cpu_idle"]})
+    cpu_pct_hist.append(s["cpu_pct"])
+    _prev_cpu = {"total": s["cpu_total"], "idle": s["cpu_idle"]}
+    return s
 
-    # ═══ GPU — Adreno 643 ═══
+
+def collect_gpu():
+    """GPU — Adreno 643 via devfreq. FAST tier."""
     gpu = {}
     try:
-        # Auto-detect GPU devfreq path
-        _gpu_devfreq = None
+        gpu_devfreq = None
         try:
             for d in os.listdir("/sys/class/devfreq/"):
                 if "gpu" in d.lower() or "3d" in d:
-                    _gpu_devfreq = f"/sys/class/devfreq/{d}"
+                    gpu_devfreq = f"/sys/class/devfreq/{d}"
                     break
         except Exception:
             pass
-        if not _gpu_devfreq:
-            _gpu_devfreq = "/sys/class/devfreq/3d00000.gpu"
-        gpu_freq = read_int(f"{_gpu_devfreq}/cur_freq")
-        gpu_max = read_int(f"{_gpu_devfreq}/max_freq")
-        gpu_min = read_int(f"{_gpu_devfreq}/min_freq")
-        gpu_gov = read_file(f"{_gpu_devfreq}/governor")
-        gpu["freq_mhz"] = round(gpu_freq / 1_000_000) if gpu_freq else None
-        gpu["max_mhz"] = round(gpu_max / 1_000_000) if gpu_max else 812
-        gpu["min_mhz"] = round(gpu_min / 1_000_000) if gpu_min else None
+        if not gpu_devfreq:
+            gpu_devfreq = "/sys/class/devfreq/3d00000.gpu"
+        gpu_freq = read_int(f"{gpu_devfreq}/cur_freq")
+        gpu_max = read_int(f"{gpu_devfreq}/max_freq")
+        gpu_min = read_int(f"{gpu_devfreq}/min_freq")
+        gpu_gov = read_file(f"{gpu_devfreq}/governor")
+        gpu["freq_mhz"] = round(gpu_freq / 1_000_000) if gpu_freq is not None else None
+        gpu["max_mhz"] = round(gpu_max / 1_000_000) if gpu_max is not None else 812
+        gpu["min_mhz"] = round(gpu_min / 1_000_000) if gpu_min is not None else None
         gpu["governor"] = gpu_gov or ""
         gpu["name"] = "Adreno 643"
 
-        # GPU temps — dynamic hwmon lookup
         t0 = hwmon_int("gpuss0_thermal")
         t1 = hwmon_int("gpuss1_thermal")
-        gpu["temp"] = round(t0 / 1000, 1) if t0 else None
-        gpu["temp2"] = round(t1 / 1000, 1) if t1 else None
+        gpu["temp"] = round(t0 / 1000, 1) if t0 is not None else None
+        gpu["temp2"] = round(t1 / 1000, 1) if t1 is not None else None
 
-        gpu_hist.append(gpu.get("freq_mhz", 0) or 0)
-    except Exception:
-        gpu_hist.append(0)
-    s["gpu"] = gpu
-
-    # ═══ NPU — Hexagon DSP ═══
-    npu = {"name": "Hexagon v68 (12 TOPS)"}
-    try:
-        # remoteproc0 = ADSP, remoteproc1 = CDSP
-    # But the names inside are swapped on this platform
-        for i, key in [(0, "adsp"), (1, "cdsp")]:
-            state = read_file(f"/sys/class/remoteproc/remoteproc{i}/state")
-            name = read_file(f"/sys/class/remoteproc/remoteproc{i}/name")
-            npu[key] = {"state": state or "unknown", "name": name or ""}
-
-        # FastRPC devices
-        fastrpc = []
-        for d in ["/dev/fastrpc-cdsp", "/dev/fastrpc-adsp",
-                   "/dev/fastrpc-cdsp-secure", "/dev/fastrpc-adsp-secure"]:
-            if os.path.exists(d):
-                fastrpc.append(d.replace("/dev/", ""))
-        npu["fastrpc"] = fastrpc
-
-        # NPU temps — dynamic hwmon lookup
-        t0 = hwmon_int("nspss0_thermal")
-        t1 = hwmon_int("nspss1_thermal")
-        npu["temp"] = round(t0 / 1000, 1) if t0 else None
-        npu["temp2"] = round(t1 / 1000, 1) if t1 else None
-
-        # FastRPC process tracking — who has the DSP open
-        fastrpc_procs = []
-        dsp_active = False
-        try:
-            for pid_s in os.listdir("/proc"):
-                if not pid_s.isdigit() or int(pid_s) == os.getpid():
-                    continue
-                try:
-                    fd_dir = f"/proc/{pid_s}/fd"
-                    for fd in os.listdir(fd_dir):
-                        link = os.readlink(f"{fd_dir}/{fd}")
-                        if "fastrpc-cdsp" in link:
-                            comm = read_file(f"/proc/{pid_s}/comm") or "?"
-                            fastrpc_procs.append({"pid": int(pid_s), "comm": comm})
-                            dsp_active = True
-                            break
-                except (PermissionError, OSError):
-                    pass
-        except Exception:
-            pass
-        npu["fastrpc_procs"] = fastrpc_procs
-        npu["dsp_active"] = dsp_active
-
-        # AI Agent inference metrics (port 4210)
-        agent = {"available": False}
-        try:
-            import urllib.request
-            with urllib.request.urlopen("http://localhost:4210/api/health", timeout=2) as resp:
-                ah = json.loads(resp.read())
-                agent["available"] = ah.get("status") == "ok"
-                agent["npu_enabled"] = ah.get("npu", False)
-            with urllib.request.urlopen("http://localhost:4210/api/kb/status", timeout=2) as resp:
-                kb = json.loads(resp.read())
-                agent["total_chunks"] = kb.get("total_documents", 0)
-                agent["unique_symbols"] = kb.get("unique_symbols", 0)
-                job = kb.get("job", {})
-                agent["indexer_running"] = job.get("status") in ("running", "paused")
-                agent["processed"] = job.get("processed", 0)
-                agent["total_files"] = job.get("total_files", 0)
-                agent["chunks_per_min"] = round(job.get("throughput_chunks_per_min", 0), 1)
-            with urllib.request.urlopen("http://localhost:4210/api/kb/metrics", timeout=2) as resp:
-                m = json.loads(resp.read())
-                agent["embed_per_sec"] = m.get("throughput", {}).get("embeddings_per_sec", 0)
-                agent["processed_today"] = m.get("throughput", {}).get("processed_today", 0)
-                agent["processed_hour"] = m.get("throughput", {}).get("processed_last_hour", 0)
-                st = m.get("stage_timing", {})
-                agent["embed_avg_ms"] = st.get("embed", {}).get("avg_ms", 0)
-                agent["extract_avg_ms"] = st.get("extract", {}).get("avg_ms", 0)
-        except Exception:
-            pass
-        npu["agent"] = agent
-
-        # Synthetic utilization estimate
-        # Embedding throughput → how busy is the inference pipeline
-        cpm = agent.get("chunks_per_min", 0)
-        embed_ms = agent.get("embed_avg_ms", 0) or 46  # default CPU estimate
-        if cpm > 0:
-            busy_frac = min(1.0, (cpm * embed_ms) / 60000)
-            npu["inferred_util"] = round(busy_frac * 100, 1)
+        # "util" = clock position within (min,max): 0 at idle floor, 100 at max.
+        # Adreno has no busy/total counters; ondemand raises clock with load,
+        # so clock travel is the load proxy (floor-at-idle semantics).
+        freq, fmin, fmax = gpu.get("freq_mhz"), gpu.get("min_mhz"), gpu.get("max_mhz")
+        if freq is not None and fmin is not None and fmax and fmax > fmin:
+            gpu["util"] = min(100, max(0, round(100.0 * (freq - fmin) / (fmax - fmin))))
         else:
-            npu["inferred_util"] = 0
-        npu_util_hist.append(npu["inferred_util"])
-        npu_latency_hist.append(embed_ms if embed_ms and cpm > 0 else 0)
+            gpu["util"] = 0
+        gpu_hist.append(gpu["util"])
+    except Exception:
+        log.exception("gpu stats failed")
+        gpu_hist.append(0)
+    return gpu
+
+
+def collect_agent():
+    """AI agent API (health, KB status, metrics). SLOW tier (10s)."""
+    import urllib.request
+    agent = {"available": False}
+    try:
+        with urllib.request.urlopen(f"{AGENT_URL}/api/health", timeout=2) as resp:
+            ah = json.loads(resp.read())
+            agent["available"] = ah.get("status") == "ok"
+            agent["npu_enabled"] = ah.get("npu", False)
     except Exception:
         pass
-    s["npu"] = npu
+    if not agent.get("available"):
+        return agent  # agent offline — skip KB endpoints (avoids log noise)
+    try:
+        with urllib.request.urlopen(f"{AGENT_URL}/api/kb/status", timeout=2) as resp:
+            kb = json.loads(resp.read())
+            agent["total_chunks"] = kb.get("total_documents", 0)
+            agent["unique_symbols"] = kb.get("unique_symbols", 0)
+            job = kb.get("job", {})
+            agent["indexer_running"] = job.get("status") in ("running", "paused")
+            agent["processed"] = job.get("processed", 0)
+            agent["total_files"] = job.get("total_files", 0)
+            agent["chunks_per_min"] = round(job.get("throughput_chunks_per_min", 0), 1)
+    except Exception:
+        log.warning("agent /api/kb/status failed")
+    try:
+        with urllib.request.urlopen(f"{AGENT_URL}/api/kb/metrics", timeout=2) as resp:
+            m = json.loads(resp.read())
+            agent["embed_per_sec"] = m.get("throughput", {}).get("embeddings_per_sec", 0)
+            agent["processed_today"] = m.get("throughput", {}).get("processed_today", 0)
+            agent["processed_hour"] = m.get("throughput", {}).get("processed_last_hour", 0)
+            st = m.get("stage_timing", {})
+            agent["embed_avg_ms"] = st.get("embed", {}).get("avg_ms", 0)
+            agent["extract_avg_ms"] = st.get("extract", {}).get("avg_ms", 0)
+    except Exception:
+        log.warning("agent /api/kb/metrics failed")
+    return agent
 
-    # ═══ RAM ═══
+
+def collect_fastrpc_procs():
+    """Which processes hold a FastRPC (DSP) fd open. SLOW tier (10s)."""
+    procs, active = [], False
+    for pid_s in os.listdir("/proc"):
+        if not pid_s.isdigit() or int(pid_s) == os.getpid():
+            continue
+        try:
+            fd_dir = f"/proc/{pid_s}/fd"
+            for fd in os.listdir(fd_dir):
+                link = os.readlink(f"{fd_dir}/{fd}")
+                if "fastrpc-cdsp" in link:
+                    comm = read_file(f"/proc/{pid_s}/comm") or "?"
+                    procs.append({"pid": int(pid_s), "comm": comm})
+                    active = True
+                    break
+        except (PermissionError, OSError):
+            pass
+    return procs, active
+
+
+def collect_npu():
+    """NPU — Hexagon DSP. FAST: remoteproc/temps; SLOW: agent, FastRPC procs."""
+    npu = {"name": "Hexagon v68 (12 TOPS)"}
+    # remoteproc0 = ADSP, remoteproc1 = CDSP
+    for i, key in [(0, "adsp"), (1, "cdsp")]:
+        state = read_file(f"/sys/class/remoteproc/remoteproc{i}/state")
+        name = read_file(f"/sys/class/remoteproc/remoteproc{i}/name")
+        npu[key] = {"state": state or "unknown", "name": name or ""}
+
+    fastrpc = []
+    for d in ["/dev/fastrpc-cdsp", "/dev/fastrpc-adsp",
+              "/dev/fastrpc-cdsp-secure", "/dev/fastrpc-adsp-secure"]:
+        if os.path.exists(d):
+            fastrpc.append(d.replace("/dev/", ""))
+    npu["fastrpc"] = fastrpc
+
+    t0 = hwmon_int("nspss0_thermal")
+    t1 = hwmon_int("nspss1_thermal")
+    npu["temp"] = round(t0 / 1000, 1) if t0 is not None else None
+    npu["temp2"] = round(t1 / 1000, 1) if t1 is not None else None
+
+    npu["agent"] = _slow("agent", 10, collect_agent, {"available": False})
+    procs = _slow("fastrpc_procs", 10, collect_fastrpc_procs, ([], False))
+    npu["fastrpc_procs"], npu["dsp_active"] = procs
+
+    # Synthetic utilization estimate (from possibly-stale agent data)
+    cpm = agent_cpm = npu["agent"].get("chunks_per_min", 0) or 0
+    embed_ms = npu["agent"].get("embed_avg_ms", 0) or 46  # default CPU estimate
+    if cpm > 0:
+        busy_frac = min(1.0, (cpm * embed_ms) / 60000)
+        npu["inferred_util"] = round(busy_frac * 100, 1)
+    else:
+        npu["inferred_util"] = 0
+    npu_util_hist.append(npu["inferred_util"])
+    npu_latency_hist.append(embed_ms if embed_ms and cpm > 0 else 0)
+    return npu
+
+
+def collect_ram():
+    """RAM + swap. FAST tier."""
+    s = {}
     try:
         mi = {}
         for line in read_file("/proc/meminfo").split("\n"):
@@ -354,10 +603,9 @@ def get_stats():
         total = mi["MemTotal"]
         avail = mi.get("MemAvailable", mi.get("MemFree", 0) + mi.get("Buffers", 0) + mi.get("Cached", 0))
         used = total - avail
-        cached = mi.get("Cached", 0) + mi.get("Buffers", 0)
         s["ram_total"] = total
         s["ram_used"] = used
-        s["ram_cached"] = cached
+        s["ram_cached"] = mi.get("Cached", 0) + mi.get("Buffers", 0)
         s["ram_avail"] = avail
         s["ram_buffers"] = mi.get("Buffers", 0)
         s["ram_free"] = mi.get("MemFree", 0)
@@ -365,17 +613,22 @@ def get_stats():
         s["ram_pct"] = round(used / total * 100, 1)
         stotal = mi.get("SwapTotal", 0)
         sfree = mi.get("SwapFree", stotal)
-        sused = stotal - sfree
         s["swap_total"] = stotal
-        s["swap_used"] = sused
+        s["swap_used"] = stotal - sfree
         s["swap_free"] = sfree
-        s["swap_pct"] = round(sused / stotal * 100, 1) if stotal else 0
+        s["swap_pct"] = round((stotal - sfree) / stotal * 100, 1) if stotal else 0
         ram_hist.append(s["ram_pct"])
     except Exception:
+        log.exception("ram stats failed")
         s["ram_pct"] = 0
         ram_hist.append(0)
+    return s
 
-    # ═══ DISK / NVMe ═══
+
+def collect_disk():
+    """Disk usage, whole-disk size, I/O speed, NVMe SMART. FAST tier (SMART cached 30s)."""
+    s = {}
+    now = time.time()
     try:
         st = os.statvfs("/")
         total = st.f_blocks * st.f_frsize
@@ -385,7 +638,11 @@ def get_stats():
         s["disk_free"] = total - used
         s["disk_pct"] = round(used / total * 100, 1)
     except Exception:
+        log.exception("disk usage failed")
         s["disk_pct"] = 0
+
+    # Whole-disk size (same on all partitions/OSes)
+    s["disk_nvme_total"] = get_nvme_whole_size()
 
     # Disk I/O — auto-detect root block device
     _root_disk = "nvme0n1"
@@ -408,25 +665,24 @@ def get_stats():
                     r_bytes = int(parts[5]) * 512
                     w_bytes = int(parts[9]) * 512
                     dt = now - prev_disk["ts"] if prev_disk["ts"] > 0 else 1
-                    dr = max(0, (r_bytes - prev_disk["r"]) / dt) if prev_disk["ts"] > 0 else 0
-                    dw = max(0, (w_bytes - prev_disk["w"]) / dt) if prev_disk["ts"] > 0 else 0
+                    s["disk_r_speed"] = max(0, (r_bytes - prev_disk["r"]) / dt) if prev_disk["ts"] > 0 else 0
+                    s["disk_w_speed"] = max(0, (w_bytes - prev_disk["w"]) / dt) if prev_disk["ts"] > 0 else 0
                     prev_disk.update({"r": r_bytes, "w": w_bytes, "ts": now})
-                    s["disk_r_speed"] = dr
-                    s["disk_w_speed"] = dw
-                    disk_r_hist.append(dr)
-                    disk_w_hist.append(dw)
+                    disk_r_hist.append(s["disk_r_speed"])
+                    disk_w_hist.append(s["disk_w_speed"])
                     break
     except Exception:
+        log.exception("disk io failed")
         s["disk_r_speed"] = 0
         s["disk_w_speed"] = 0
         disk_r_hist.append(0)
         disk_w_hist.append(0)
 
-    # NVMe SMART
+    # NVMe SMART (30s cache)
     nvme = get_nvme_smart()
     nvme_data = {"temps": [], "health": {}}
-    # NVMe temp sensors — dynamic hwmon lookup
-    _nvme_hwmon = _hwmon.get("nvme")
+    _ensure_hwmon()
+    _nvme_hwmon = _hwmon.get("nvme") if _hwmon else None
     for i in range(1, 4):
         t = read_int(f"/sys/class/hwmon/{_nvme_hwmon}/temp{i}_input") if _nvme_hwmon else None
         if t is not None:
@@ -457,7 +713,6 @@ def get_stats():
             "controller_busy_h": nvme.get("controller_busy_time", "?"),
             "errors": nvme.get("num_err_log_entries", "0"),
         }
-        # Extract NVMe data unit GB values from smart-log output like "890254 (455.81 GB)"
         du_read = nvme.get("data_units_read", "0")
         du_written = nvme.get("data_units_written", "0")
         gb_read_m = re.search(r'\(([\d.]+)\s*GB\)', du_read)
@@ -465,65 +720,31 @@ def get_stats():
         nvme_data["health"]["total_read_gb"] = round(float(gb_read_m.group(1)), 1) if gb_read_m else None
         nvme_data["health"]["total_written_gb"] = round(float(gb_written_m.group(1)), 1) if gb_written_m else None
     s["nvme"] = nvme_data
+    return s
 
-    # ═══ VOLTAGES ═══
+
+def collect_regulators():
+    """Voltage regulators. SLOW tier (30s)."""
     regulators = []
-    try:
-        for r in sorted(os.listdir("/sys/class/regulator/")):
-            rpath = f"/sys/class/regulator/{r}"
-            status = read_file(f"{rpath}/status") or ""
-            if status == "off":
-                continue
-            name = read_file(f"{rpath}/name") or r
-            uv = read_int(f"{rpath}/microvolts")
-            regulators.append({
-                "name": name,
-                "voltage_v": round(uv / 1_000_000, 3) if uv else None,
-                "status": status,
-            })
-    except Exception:
-        pass
-    s["regulators"] = regulators
+    for r in sorted(os.listdir("/sys/class/regulator/")):
+        rpath = f"/sys/class/regulator/{r}"
+        status = read_file(f"{rpath}/status") or ""
+        if status == "off":
+            continue
+        name = read_file(f"{rpath}/name") or r
+        uv = read_int(f"{rpath}/microvolts")
+        regulators.append({
+            "name": name,
+            "voltage_v": round(uv / 1_000_000, 3) if uv is not None else None,
+            "status": status,
+        })
+    return regulators
 
-    # ═══ THERMALS — Full Map ═══
+
+def collect_thermals():
+    """All thermal zones. FAST tier."""
+    s = {}
     thermals = {}
-    # Map thermal zone names to friendly labels
-    THERMAL_LABELS = {
-        "cpu0-thermal": "CPU Core 0",
-        "cpu1-thermal": "CPU Core 1",
-        "cpu2-thermal": "CPU Core 2",
-        "cpu3-thermal": "CPU Core 3",
-        "cpuss0-thermal": "CPU Subsystem 0",
-        "cpuss1-thermal": "CPU Subsystem 1",
-        "cpu4-thermal": "CPU Core 4",
-        "cpu5-thermal": "CPU Core 5",
-        "cpu6-thermal": "CPU Core 6",
-        "cpu7-thermal": "CPU Core 7",
-        "cpu8-thermal": "CPU Cluster 0",
-        "cpu9-thermal": "CPU Cluster 1",
-        "cpu10-thermal": "CPU Cluster 2",
-        "cpu11-thermal": "CPU Cluster 3",
-        "aoss0-thermal": "AOSS 0",
-        "aoss1-thermal": "AOSS 1",
-        "gpuss0-thermal": "GPU Shader 0",
-        "gpuss1-thermal": "GPU Shader 1",
-        "nspss0-thermal": "NPU/DSP 0",
-        "nspss1-thermal": "NPU/DSP 1",
-        "video-thermal": "VPU (Adreno 633)",
-        "ddr-thermal": "DDR Memory",
-        "mdmss0-thermal": "Modem 0",
-        "mdmss1-thermal": "Modem 1",
-        "mdmss2-thermal": "Modem 2",
-        "mdmss3-thermal": "Modem 3",
-        "camera0-thermal": "Camera",
-        "pm8350c-thermal": "PMIC PM8350C",
-        "pm7250b-thermal": "PMIC PM7250B",
-        "pm7325-thermal": "PMIC PM7325",
-        "xo-thermal": "Crystal Oscillator",
-        "quiet-thermal": "Quiet Zone",
-        "msm-skin-thermal": "Board Skin",
-        "ufs-thermal": "UFS Controller",
-    }
     try:
         for tz in sorted(os.listdir("/sys/class/thermal/")):
             if not tz.startswith("thermal_zone"):
@@ -535,17 +756,20 @@ def get_stats():
                 label = THERMAL_LABELS.get(tz_type, tz_type)
                 thermals[tz_type] = {"label": label, "temp": round(tz_temp / 1000, 1)}
     except Exception:
-        pass
+        log.exception("thermal stats failed")
     s["thermals"] = thermals
     if thermals:
         cpu_temps = [v["temp"] for k, v in thermals.items() if k.startswith("cpu") and "cluster" not in v["label"].lower() and "subsystem" not in v["label"].lower()]
         s["temp_cpu_max"] = round(max(cpu_temps), 1) if cpu_temps else None
         avg_all = sum(v["temp"] for v in thermals.values()) / len(thermals)
         temp_hist.append(round(avg_all, 1))
+    return s
 
-    # ═══ NETWORK ═══
+
+def collect_net():
+    """Network interfaces, speeds, IPs, connectivity. FAST tier (conn cached 15s)."""
+    now = time.time()
     net = {}
-    # Auto-detect real network interfaces (skip lo, docker, veth, br-)
     interfaces = []
     try:
         for iface in sorted(os.listdir("/sys/class/net/")):
@@ -558,7 +782,7 @@ def get_stats():
     total_rx = total_tx = 0
     primary_speed_rx = 0
     primary_speed_tx = 0
-    primary_iface = None
+    primary = get_primary_iface()
 
     try:
         with open("/proc/net/dev") as f:
@@ -574,7 +798,6 @@ def get_stats():
                 if iface in interfaces:
                     speed_rx = max(0, (rx - prev_net.get(iface + "_rx", 0)) / max(now - prev_net.get("ts", 1), 0.001)) if prev_net.get("ts") > 0 else 0
                     speed_tx = max(0, (tx - prev_net.get(iface + "_tx", 0)) / max(now - prev_net.get("ts", 1), 0.001)) if prev_net.get("ts") > 0 else 0
-                    # Get operational state
                     op_state = read_file(f"/sys/class/net/{iface}/operstate") or "unknown"
                     net["interfaces"][iface] = {
                         "rx": rx, "tx": tx,
@@ -583,189 +806,158 @@ def get_stats():
                     }
                     prev_net[iface + "_rx"] = rx
                     prev_net[iface + "_tx"] = tx
-                    if iface == "enp1s0":
+                    if iface == primary:
                         primary_speed_rx = speed_rx
                         primary_speed_tx = speed_tx
-                        primary_iface = iface
 
         prev_net["ts"] = now
         net["total_rx"] = total_rx
         net["total_tx"] = total_tx
-        s["net_rx_speed"] = primary_speed_rx
-        s["net_tx_speed"] = primary_speed_tx
         net_rx_hist.append(primary_speed_rx)
         net_tx_hist.append(primary_speed_tx)
     except Exception:
+        log.exception("net stats failed")
         net_rx_hist.append(0)
         net_tx_hist.append(0)
-    s["net"] = net
 
-    # IPs
-    s["ip_lan"] = run("ip route get 1.1.1.1 2>/dev/null | awk '{print $7}'") or run("hostname -I 2>/dev/null | awk '{print $1}'") or ""
-    s["ip_tailscale"] = run("tailscale ip -4 2>/dev/null") or "—"
+    s = {
+        "net": net,
+        "net_rx_speed": primary_speed_rx,
+        "net_tx_speed": primary_speed_tx,
+        "ip_lan": get_lan_ip(),
+        "ip_tailscale": get_iface_ips().get("tailscale0") or "—",
+        "primary_iface": primary or "",
+        "router_ip": ROUTER_IP,
+        "server_ip": SERVER_IP,
+    }
+    s["dns_router"], s["dns_cf"], s["ping_server"] = _slow(
+        "conn", 15, collect_connectivity, (False, False, None))
+    return s
 
-    # DNS checks
-    s["dns_pi"] = run("getent hosts test.local 2>/dev/null || timeout 2 nslookup google.com 192.168.1.69 2>/dev/null | grep -q 'Address' && echo OK || echo FAIL") == "OK"
-    # Simpler: can we reach the Pi DNS?
-    pi_dns = run("timeout 2 nslookup google.com 192.168.1.69 2>/dev/null")
-    s["dns_pi"] = "Server:" in pi_dns or "Address" in pi_dns
-    s["dns_internet"] = run("getent hosts google.com 2>/dev/null") != ""
 
-    # Pings
-    for target, key in [("192.168.1.69", "ping_pi"), ("1.1.1.1", "ping_internet")]:
-        ping = run(f"ping -c 1 -W 2 {target} 2>/dev/null | grep 'time='")
-        try:
-            s[key] = float(re.search(r'time=([\d.]+)', ping).group(1)) if ping else None
-        except Exception:
-            s[key] = None
+def collect_connectivity():
+    """Router DNS + internet DNS health (pure Python; no nslookup in container),
+    plus ping latency to SERVER_IP when Q6A_SERVER_IP is configured.
+    The DNS checks already prove reachability of the router."""
+    dns_router, _ = _dns_query(ROUTER_IP)
+    dns_cf, _ = _dns_query("1.1.1.1")
+    ping_ms = None
+    if SERVER_IP:
+        ping = run(f"ping -c 1 -W 2 {SERVER_IP} 2>/dev/null | grep 'time='")
+        m = re.search(r'time=([\d.]+)', ping) if ping else None
+        if m:
+            ping_ms = float(m.group(1))
+    return dns_router, dns_cf, ping_ms
 
-    # ═══ UPTIME ═══
-    try:
-        s["uptime"] = round(float(read_file("/proc/uptime").split()[0]))
-    except Exception:
-        s["uptime"] = 0
 
-    # ═══ DOCKER ═══
-    try:
-        out = run("docker ps -a --format '{{.Names}}\\t{{.Status}}\\t{{.State}}'", timeout=5)
-        containers = []
-        for line in out.split("\n"):
-            if not line:
-                continue
-            parts = line.split("\t")
-            if len(parts) >= 3:
-                clean_name = parts[0].replace("stonk_v3_", "")
-                containers.append({
-                    "name": clean_name,
-                    "raw_name": parts[0],
-                    "status": parts[1],
-                    "state": parts[2],
-                })
-        s["containers"] = containers
-        s["container_up"] = sum(1 for c in containers if c["state"] == "running")
-        s["container_total"] = len(containers)
-    except Exception:
-        s["containers"] = []
-        s["container_up"] = 0
-        s["container_total"] = 0
-
-    # ═══ PROCESSES ═══
-    procs = []
-    try:
-        # Read top processes from /proc directly (BusyBox ps lacks cpu/mem columns)
-        import heapq
-        pid_list = []
-        for pid_s in os.listdir("/proc"):
-            if not pid_s.isdigit():
-                continue
-            try:
-                stat = read_file(f"/proc/{pid_s}/stat")
-                if not stat:
-                    continue
-                fields = stat.split()
-                # fields[1] = comm (in parens), fields[17] = starttime, fields[13] = utime, fields[14] = stime
-                # fields[23] = rss (pages)
-                comm = fields[1].strip("()")
-                state = fields[2]
-                if state in ("I", "S", "D", "R", "Z"):
-                    try:
-                        rss_pages = int(fields[23])
-                        rss_mb = round(rss_pages * 4 / 1024, 1)  # 4KB pages
-                        pid_list.append((rss_mb, int(pid_s), comm, state))
-                    except (ValueError, IndexError):
-                        pass
-            except (PermissionError, OSError):
-                pass
-        # Sort by RSS (memory) descending, take top 8
-        pid_list.sort(key=lambda x: x[0], reverse=True)
-        for rss_mb, pid, comm, state in pid_list[:8]:
-            procs.append({
-                "pid": pid,
-                "cpu": 0,  # CPU% needs delta calculation, show RSS-sorted instead
-                "mem": round(rss_mb / (s["ram_total"] / 1024) * 100, 1) if s.get("ram_total") else 0,
-                "rss_mb": rss_mb,
-                "cmd": comm,
-                "state": state,
+def collect_docker():
+    """Docker containers. SLOW tier (15s)."""
+    out = run("docker ps -a --format '{{.Names}}\\t{{.Status}}\\t{{.State}}'", timeout=5)
+    containers = []
+    for line in out.split("\n"):
+        if not line:
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 3:
+            clean_name = parts[0].removeprefix(CONTAINER_PREFIX) if CONTAINER_PREFIX else parts[0]
+            containers.append({
+                "name": clean_name,
+                "raw_name": parts[0],
+                "status": parts[1],
+                "state": parts[2],
             })
-    except Exception:
-        pass
+    return {
+        "containers": containers,
+        "container_up": sum(1 for c in containers if c["state"] == "running"),
+        "container_total": len(containers),
+    }
 
-    # System stats — use /proc directly since BusyBox ps is limited
-    proc_count = 0
-    thread_count = 0
-    zombies = 0
-    try:
-        # Count directories in /proc that are numeric = process count
-        proc_count = sum(1 for d in os.listdir("/proc") if d.isdigit())
-        # Count threads via /proc/<pid>/task
-        for pid in os.listdir("/proc"):
-            if pid.isdigit():
+
+def collect_procs():
+    """Top-8 by RSS + process/thread/zombie counts, single /proc pass. SLOW tier (10s)."""
+    procs = []
+    proc_count = thread_count = zombies = 0
+    page_kb = os.sysconf("SC_PAGE_SIZE") // 1024 or 4
+    for pid_s in os.listdir("/proc"):
+        if not pid_s.isdigit():
+            continue
+        proc_count += 1
+        try:
+            stat = read_file(f"/proc/{pid_s}/stat")
+            if not stat:
+                continue
+            fields = stat.split()
+            state = fields[2]
+            if state == "Z":
+                zombies += 1
+            if state in ("I", "S", "D", "R", "Z"):
                 try:
-                    stat = read_file(f"/proc/{pid}/stat")
-                    if stat:
-                        # 3rd field is state, Z = zombie
-                        fields = stat.split()
-                        if len(fields) > 2 and fields[2] == "Z":
-                            zombies += 1
-                    task_dir = f"/proc/{pid}/task"
-                    if os.path.isdir(task_dir):
-                        thread_count += len(os.listdir(task_dir))
-                except (PermissionError, OSError):
+                    rss_mb = round(int(fields[23]) * page_kb / 1024, 1)
+                    procs.append((rss_mb, int(pid_s), fields[1].strip("()"), state))
+                except (ValueError, IndexError):
                     pass
-    except Exception:
-        pass
+            task_dir = f"/proc/{pid_s}/task"
+            if os.path.isdir(task_dir):
+                thread_count += len(os.listdir(task_dir))
+        except (PermissionError, OSError):
+            pass
+    procs.sort(key=lambda x: x[0], reverse=True)
+    return {"procs": procs[:8], "proc_count": proc_count,
+            "thread_count": thread_count, "zombies": zombies}
 
-    # Zram compression
+
+def collect_zram():
+    """Zram compression stats. SLOW tier (30s)."""
     zram = []
-    try:
-        for i in range(3):
-            ds = read_int(f"/sys/block/zram{i}/disksize")
-            mm = read_file(f"/sys/block/zram{i}/mm_stat")
-            if ds and mm:
-                parts = mm.split()
-                orig = int(parts[0]) if len(parts) > 0 else 0
-                comp = int(parts[1]) if len(parts) > 1 else 0
-                if orig > 0:
-                    zram.append({
-                        "dev": f"zram{i}",
-                        "size_mb": round(ds / 1048576),
-                        "orig_mb": round(orig / 1048576),
-                        "comp_mb": round(comp / 1048576),
-                        "ratio": round((1 - comp / orig) * 100, 1) if orig > 0 else 0,
-                    })
-    except Exception:
-        pass
+    for i in range(3):
+        ds = read_int(f"/sys/block/zram{i}/disksize")
+        mm = read_file(f"/sys/block/zram{i}/mm_stat")
+        if ds and mm:
+            parts = mm.split()
+            orig = int(parts[0]) if len(parts) > 0 else 0
+            comp = int(parts[1]) if len(parts) > 1 else 0
+            if orig > 0:
+                zram.append({
+                    "dev": f"zram{i}",
+                    "size_mb": round(ds / 1048576),
+                    "orig_mb": round(orig / 1048576),
+                    "comp_mb": round(comp / 1048576),
+                    "ratio": round((1 - comp / orig) * 100, 1) if orig > 0 else 0,
+                })
+    return zram
 
-    # OS info
+
+_os_info = None
+
+def collect_os():
+    """OS/kernel/boot info. Built once, cached forever."""
+    global _os_info
+    if _os_info is not None:
+        return _os_info
     os_info = {}
     try:
-        # Read from host's /proc which is bind-mounted
         os_info["kernel"] = read_file("/proc/sys/kernel/osrelease") or ""
-        # Host OS is Armbian — check /proc/version or /etc/os-release from host
-        # Since /etc is container's, parse /proc/version instead
-        proc_version = read_file("/proc/version") or ""
-        if "Ubuntu" in proc_version or "ubuntu" in proc_version:
-            os_info["distro"] = "Armbian 26.2.4 (Ubuntu Noble)"
+        # Host distro: /etc/os-release bind-mounted as /host-os-release (see compose)
+        for line in (read_file("/host-os-release") or "").split("\n"):
+            if line.startswith("PRETTY_NAME="):
+                os_info["distro"] = line.split("=", 1)[1].strip().strip('"')
+                break
         else:
-            os_info["distro"] = "Armbian"
-        # Boot time from /proc/stat btime
+            proc_version = read_file("/proc/version") or ""
+            os_info["distro"] = "Ubuntu" if ("Ubuntu" in proc_version or "ubuntu" in proc_version) else "Unknown"
         for line in read_file("/proc/stat").split("\n"):
             if line.startswith("btime"):
-                import datetime
                 btime = int(line.split()[1])
                 os_info["boot_time"] = datetime.datetime.fromtimestamp(btime).strftime("%Y-%m-%d %H:%M")
                 break
     except Exception:
-        pass
+        log.exception("os info failed")
+    _os_info = os_info
+    return os_info
 
-    s["procs"] = procs[:6]
-    s["proc_count"] = proc_count
-    s["thread_count"] = thread_count
-    s["zombies"] = zombies
-    s["zram"] = zram
-    s["os_info"] = os_info
 
-    # ═══ HEALTH ═══
+def compute_health(s):
+    """Health scoring — shared by the web server and the CLI monitor."""
     issues = []
     if s.get("cpu_pct", 0) > 80:
         issues.append(f"CPU high: {s['cpu_pct']}%")
@@ -775,14 +967,13 @@ def get_stats():
         issues.append(f"Disk low: {100 - s['disk_pct']:.0f}% free")
     if s.get("swap_pct", 0) > 50:
         issues.append(f"Swap high: {s['swap_pct']}%")
-    if thermals:
-        for k, v in thermals.items():
-            if v["temp"] > 75:
-                issues.append(f"{v['label']} hot: {v['temp']}°C")
-    if not s.get("dns_internet"):
+    for v in s.get("thermals", {}).values():
+        if v["temp"] > 75:
+            issues.append(f"{v['label']} hot: {v['temp']}°C")
+    if not s.get("dns_router"):
+        issues.append("Router DNS failing")
+    if not s.get("dns_cf"):
         issues.append("Internet DNS failing")
-    if s.get("ping_internet") is None:
-        issues.append("No internet connectivity")
     if s.get("container_up", 0) < s.get("container_total", 0):
         down = s["container_total"] - s["container_up"]
         issues.append(f"{down} container(s) down")
@@ -791,10 +982,51 @@ def get_stats():
         issues.append(f"NVMe wear: {nvme_h['wear']}%")
     s["health"] = "OK" if not issues else "ISSUES"
     s["issues"] = issues
+    return s
+
+
+def get_stats():
+    s = {}
+
+    # ── FAST tier (every cycle, ~2s) ──
+    s.update(_fast("cpu", collect_cpu) or {})
+    s["gpu"] = _fast("gpu", collect_gpu) or {}
+    s["npu"] = _fast("npu", collect_npu) or {}
+    s.update(_fast("ram", collect_ram) or {})
+    s.update(_fast("disk", collect_disk) or {})
+    s.update(_fast("thermals", collect_thermals) or {})
+    s.update(_fast("net", collect_net) or {})
+
+    # ── SLOW tier (cached intervals; stale values persist between runs) ──
+    s.update(_slow("docker", 15, collect_docker,
+                   {"containers": [], "container_up": 0, "container_total": 0}))
+    pinfo = _slow("procs", 10, collect_procs,
+                  {"procs": [], "proc_count": 0, "thread_count": 0, "zombies": 0})
+    s["procs"] = [{
+        "pid": pid,
+        "cpu": 0,  # CPU% needs delta calculation, show RSS-sorted instead
+        "mem": round(rss_mb / (s.get("ram_total", 0) / 1024) * 100, 1) if s.get("ram_total") else 0,
+        "rss_mb": rss_mb,
+        "cmd": cmd,
+        "state": state,
+    } for rss_mb, pid, cmd, state in pinfo["procs"][:6]]
+    s["proc_count"] = pinfo["proc_count"]
+    s["thread_count"] = pinfo["thread_count"]
+    s["zombies"] = pinfo["zombies"]
+    s["zram"] = _slow("zram", 30, collect_zram, [])
+    s["regulators"] = _slow("regulators", 30, collect_regulators, [])
+    s["os_info"] = collect_os()
+    try:
+        s["uptime"] = int(float(read_file("/proc/uptime").split()[0]))
+    except Exception:
+        s["uptime"] = 0
+
+    # ═══ HEALTH ═══
+    compute_health(s)
 
     # History
     s["hist"] = {
-        "cpu": list(cpu_hist),
+        "cpu": list(cpu_pct_hist),
         "ram": list(ram_hist),
         "gpu": [g for g in gpu_hist],
         "net_rx": list(net_rx_hist),
@@ -806,6 +1038,7 @@ def get_stats():
         "npu_latency": list(npu_latency_hist),
     }
     return s
+
 
 DASHBOARD = r"""<!DOCTYPE html>
 <html lang="en">
@@ -960,7 +1193,8 @@ function dualSpark(id,d1,d2,c1,c2,fixed_max){
 function render(d){
   // Header
   const ipStr = d.ip_lan ? '<span>'+d.ip_lan+'</span>' : '';
-  $('meta-text').innerHTML = ipStr + '<span>'+new Date().toLocaleTimeString()+'</span><span>↑ '+fmtUp(d.uptime)+'</span>';
+  const tsStr = (d.ip_tailscale && d.ip_tailscale!=='—') ? '<span>TS '+d.ip_tailscale+'</span>' : '';
+  $('meta-text').innerHTML = ipStr + tsStr + '<span>'+new Date().toLocaleTimeString()+'</span><span>↑ '+fmtUp(d.uptime)+'</span>';
 
   // Pills
   const cpuC=tc(d.cpu_pct,60,80),ramC=tc(d.ram_pct,75,90),diskC=tc(d.disk_pct,80,90);
@@ -972,6 +1206,8 @@ function render(d){
     {l:'DISK',v:d.disk_pct.toFixed(0)+'%',c:diskC},
     {l:'LOAD',v:d.load[0].toFixed(2),c:tc(d.load[0],4,7)},
     {l:'TEMP',v:(tempMax||'—')+'°',c:tempC},
+    {l:'NET',v:fmtB(d.net_rx_speed||0)+'/s',c:'cy'},
+    {l:'NPU',v:(d.npu&&d.npu.dsp_active)?'ACTIVE':'IDLE',c:(d.npu&&d.npu.dsp_active)?'ok':''},
     {l:'DOCKER',v:d.container_up+'/'+d.container_total,c:d.container_up===d.container_total?'ok':'cr'},
     {l:'HEALTH',v:d.health,c:hc},
   ].map(x=>'<div class="pill"><div class="v '+x.c+'">'+x.v+'</div><div class="l">'+x.l+'</div></div>').join('');
@@ -1112,10 +1348,12 @@ function render(d){
 
   // ═══ NVMe ═══
   const nv=d.nvme||{},nh=nv.health||{};
-  h+='<div class="sec"><h2>NVMe SSD — 238.5 GB</h2>';
+  const nvmeGB=d.disk_nvme_total?(d.disk_nvme_total/1073741824).toFixed(1):(d.disk_total/1073741824).toFixed(1);
+  h+='<div class="sec"><h2>NVMe SSD — '+nvmeGB+' GB</h2>';
   h+=bar(d.disk_pct);
   h+='<canvas id="ch-disk"></canvas>';
-  h+='<div class="row"><span class="k">Used</span><span class="val '+diskC+'">'+(d.disk_used/1073741824).toFixed(1)+' / '+(d.disk_total/1073741824).toFixed(0)+' GB ('+d.disk_pct+'%)</span></div>';
+  h+='<div class="row"><span class="k">Root FS</span><span class="val '+diskC+'">'+(d.disk_used/1073741824).toFixed(1)+' / '+(d.disk_total/1073741824).toFixed(1)+' GB ('+d.disk_pct+'%)</span></div>';
+  if(d.disk_nvme_total && d.disk_nvme_total!==d.disk_total)h+='<div class="row"><span class="k">Whole Disk</span><span class="val">'+nvmeGB+' GB</span></div>';
   h+='<div class="row"><span class="k">Read</span><span class="val cy">'+fmtB(d.disk_r_speed)+'/s</span></div>';
   h+='<div class="row"><span class="k">Write</span><span class="val">'+fmtB(d.disk_w_speed)+'/s</span></div>';
   if(nv.temps&&nv.temps.length)h+='<div class="row"><span class="k">Temps</span><span class="val">'+nv.temps.map(t=>'<span class="'+tc(t,40,50)+'">'+t+'°C</span>').join(' / ')+'</span></div>';
@@ -1136,15 +1374,16 @@ function render(d){
   h+='<div class="sec"><h2>Network</h2>';
   h+='<canvas id="ch-net"></canvas>';
   // DNS & Ping
-  h+='<div class="row"><span class="k">DNS Pi (192.168.1.69)</span><span class="val '+(d.dns_pi?'ok':'cr')+'">'+(d.dns_pi?'OK':'FAIL')+'</span></div>';
-  h+='<div class="row"><span class="k">DNS Internet</span><span class="val '+(d.dns_internet?'ok':'cr')+'">'+(d.dns_internet?'OK':'FAIL')+'</span></div>';
-  h+='<div class="row"><span class="k">Ping Pi</span><span class="val '+(d.ping_pi!=null?d.ping_pi.toFixed(1)+'ms':'TIMEOUT')+'"></span></div>';
-  h+='<div class="row"><span class="k">Ping 1.1.1.1</span><span class="val '+(d.ping_internet!=null?d.ping_internet.toFixed(1)+'ms':'<span class=\"cr\">TIMEOUT</span>')+'"></span></div>';
+  h+='<div class="row"><span class="k">DNS Router</span><span class="val '+(d.dns_router?'ok':'cr')+'">'+(d.dns_router?'OK':'FAIL')+'</span></div>';
+  h+='<div class="row"><span class="k">DNS 1.1.1.1</span><span class="val '+(d.dns_cf?'ok':'cr')+'">'+(d.dns_cf?'OK':'FAIL')+'</span></div>';
+  // Ping Server — only shown when Q6A_SERVER_IP is configured
+  if(d.server_ip){
+    h+='<div class="row"><span class="k">Ping Server</span><span class="val '+(d.ping_server!=null?'ok':'cr')+'">'+(d.ping_server!=null?d.ping_server.toFixed(1)+'ms':'<span class="cr">TIMEOUT</span>')+'</span></div>';
+  }
   h+='<div class="sep"></div>';
   h+='<div class="iface-grid">';
-  const ifaceLabels={'enp1s0':'LAN (Ethernet)','wlan0':'WiFi','tailscale0':'Tailscale VPN'};
   for(const[iface,info] of Object.entries(net.interfaces||{})){
-    const label=ifaceLabels[iface]||iface;
+    const label=iface==='tailscale0'?'Tailscale VPN':/^wlan|^wlp/.test(iface)?'WiFi':(iface===d.primary_iface?'LAN (Ethernet)':iface);
     h+='<div class="iface-box">';
     h+='<div class="if-name">'+label+' <span class="'+(info.state==='up'?'ok':'wn')+'" style="font-size:9px">'+info.state.toUpperCase()+'</span></div>';
     h+='<div class="if-row"><span>↓ RX</span><span class="iv">'+fmtB(info.speed_rx)+'/s</span></div>';
@@ -1206,11 +1445,6 @@ function render(d){
   // ═══ VOLTAGES ═══
   h+='<div class="sec"><h2>Voltages / Power</h2>';
   h+='<div class="volt-grid">';
-  const importantRegs=['vph_pwr','vreg_bob_3p296','vcc_5v_peri','vcc_3v3','vcc_1v8',
-    'vreg_s7b_0p536','vreg_l1c_1p8','vreg_s1b_1p84','vreg_l2b_3p072',
-    'vreg_l6c_2p96','vreg_l9c_2p96','vreg_l10c_0p88',
-    'vreg_l1b_0p912','vreg_l6b_1p2','vreg_l9b_1p2','vreg_l7b_2v96',
-    'vreg_l17b_1p8','vreg_l18b_1p8','vreg_l19b_1p8'];
   const regLabels={'vph_pwr':'VPH PWR (Main)','vreg_bob_3p296':'BOB','vcc_5v_peri':'5V Peripherals','vcc_3v3':'3.3V Rail','vcc_1v8':'1.8V Rail','vreg_s7b_0p536':'VDD (Core)','vreg_l1c_1p8':'L1C 1.8V','vreg_s1b_1p84':'S1B','vreg_l2b_3p072':'L2B 3.07V','vreg_l6c_2v96':'L6C','vreg_l9c_2v96':'L9C','vreg_l10c_0p88':'L10C 0.88V'};
   for(const reg of d.regulators||[]){
     const label=regLabels[reg.name]||reg.name;
@@ -1258,7 +1492,7 @@ function render(d){
     const hi=d.hist;
     spark('ch-cpu',hi.cpu,'rgb(88,166,255)',100);
     spark('ch-ram',hi.ram,'rgb(63,185,80)',100);
-    spark('ch-gpu',hi.gpu,'rgb(188,140,255)');
+    spark('ch-gpu',hi.gpu,'rgb(188,140,255)',100);
     const maxD=Math.max(...hi.disk_r.concat(hi.disk_w).filter(v=>v!=null&&v>0),1);
     dualSpark('ch-disk',hi.disk_r,hi.disk_w,'rgb(57,197,207)','rgb(240,136,62)',maxD);
     const maxN=Math.max(...hi.net_rx.concat(hi.net_tx).filter(v=>v!=null&&v>0),1);
@@ -1269,8 +1503,10 @@ function render(d){
   },60);
 }
 
+const TOKEN = new URLSearchParams(location.search).get('token') || '';
+if(TOKEN){fetch('/api?token='+encodeURIComponent(TOKEN)).then(r=>{if(r.status===401)$('meta-text').textContent='Bad token'}).catch(()=>{})}
 function connectStream() {
-  const evtSource = new EventSource('/stream');
+  const evtSource = new EventSource(TOKEN ? '/stream?token=' + encodeURIComponent(TOKEN) : '/stream');
   evtSource.onmessage = function(e) {
     try {
       const d = JSON.parse(e.data);
@@ -1293,34 +1529,81 @@ connectStream();
 
 
 class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"  # keep-alive; all non-stream responses set Content-Length
+
+    def _authorized(self, u):
+        if not AUTH_TOKEN:
+            return True
+        if hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + AUTH_TOKEN):
+            return True
+        q = urllib.parse.parse_qs(u.query)
+        tok = q.get("token", [""])[0]
+        return bool(tok) and hmac.compare_digest(tok, AUTH_TOKEN)
+
+    def _send_plain(self, code, body, extra_headers=None):
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain")
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
-        if self.path == "/api":
+        u = urllib.parse.urlparse(self.path)
+        path = u.path
+        if path == "/healthz":  # unauthenticated liveness probe (Dockerfile HEALTHCHECK)
+            self._send_plain(200, b"ok\n")
+            return
+        if not self._authorized(u):
+            self._send_plain(401, b"401 Unauthorized\n", {"WWW-Authenticate": "Bearer"})
+            return
+        if path == "/api":
+            body = LATEST_STATS.encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(LATEST_STATS)))
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(LATEST_STATS.encode())
-        elif self.path == "/stream":
+            self.wfile.write(body)
+        elif path == "/stream":
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "keep-alive")
             self.end_headers()
+            last_seq = -1
             try:
-                # Send immediately upon connect
-                self.wfile.write(f"data: {LATEST_STATS}\n\n".encode())
-                self.wfile.flush()
-                # Wait for updates
                 while True:
-                    time.sleep(2)
-                    self.wfile.write(f"data: {LATEST_STATS}\n\n".encode())
-                    self.wfile.flush()
+                    if STATS_SEQ != last_seq:
+                        self.wfile.write(f"data: {LATEST_STATS}\n\n".encode())
+                        self.wfile.flush()
+                        last_seq = STATS_SEQ
+                    else:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                    STATS_EVENT.wait(2)
+                    STATS_EVENT.clear()
             except Exception:
                 pass
-        else:
+        elif path == "/export":
+            body = _export_csv().encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv")
+            self.send_header("Content-Disposition", 'attachment; filename="q6a-monitor-history.csv"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path in ("/", "/index.html"):
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             body = DASHBOARD.encode()
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            body = b"404 Not Found\n"
+            self.send_response(404)
+            self.send_header("Content-Type", "text/plain")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -1329,8 +1612,33 @@ class H(BaseHTTPRequestHandler):
         pass
 
 
+def _export_csv():
+    """History buffer (last ~4 min at 2s) as CSV. t_offset_s: seconds until now (negative = past)."""
+    hist = json.loads(LATEST_STATS).get("hist", {})
+    keys = ["cpu", "ram", "gpu", "net_rx", "net_tx", "disk_r", "disk_w", "temp", "npu_util", "npu_latency"]
+    n = max((len(hist.get(k, [])) for k in keys), default=0)
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["t_offset_s"] + keys)
+    for i in range(n):
+        row = [-(n - 1 - i) * FAST_INTERVAL]
+        for k in keys:
+            vals = hist.get(k, [])
+            row.append(vals[i] if i < len(vals) else "")
+        w.writerow(row)
+    return buf.getvalue()
+
+
 if __name__ == "__main__":
     threading.Thread(target=stats_loop, daemon=True).start()
-    print(f"System Monitor → http://0.0.0.0:{PORT}")
+    log.info("System Monitor → http://0.0.0.0:%d", PORT)
     server = ThreadingHTTPServer(("0.0.0.0", PORT), H)
+
+    def _shutdown(signum, _frame):
+        log.info("signal %d received, shutting down", signum)
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
     server.serve_forever()
+    log.info("stopped")
